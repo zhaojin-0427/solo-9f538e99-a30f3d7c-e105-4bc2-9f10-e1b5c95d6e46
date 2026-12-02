@@ -15,11 +15,48 @@ class StrictModel(BaseModel):
 
 
 class PageIn(StrictModel):
-    """录入扫描页：页号、题号、考号。"""
+    """录入扫描页：页号、题号、考号。
+
+    带 ``confirmation_no`` 时走补录：必须与教务确认的缺答（考号 + 题号）一致，
+    且原确认仍处于缺答状态；不带时为普通录入。
+    """
 
     page_no: NonEmptyStr
     question_no: NonEmptyStr
     student_no: NonEmptyStr
+    confirmation_no: Optional[NonEmptyStr] = None
+
+
+class MissingConfirmIn(StrictModel):
+    """教务核对纸卷后确认某考号某题缺答。"""
+
+    student_no: NonEmptyStr
+    question_no: NonEmptyStr
+
+
+class MissingConfirmOut(StrictModel):
+    confirmation_no: str
+    student_no: str
+    question_no: str
+    confirmed_at: str
+    status: str
+
+
+class MissingAnswerItem(BaseModel):
+    confirmation_no: str
+    question_no: str
+    confirmed_at: str
+
+
+class SupplementOut(StrictModel):
+    """补录回执：确认号首次成功补录时生成，之后原请求重发原样返回。"""
+
+    confirmation_no: str
+    page_no: str
+    question_no: str
+    student_no: str
+    registered_at: str
+    supplemented_at: str
 
 
 class ScoreIn(StrictModel):
@@ -66,6 +103,8 @@ class StudentResult(BaseModel):
     total_score: float
     graded_questions: List[ScoreItem]
     pending_questions: List[str]
+    # 教务已确认但尚未补录的缺答：单列并计零分（不进入 pending_questions）
+    missing_answers: List[MissingAnswerItem] = []
 
 
 class SessionOut(BaseModel):
@@ -100,6 +139,7 @@ class PageOut(StrictModel):
     registered_at: str
     score: Optional[float] = None
     submitted_at: Optional[str] = None
+    supplement_of: Optional[str] = None
 
 
 class OverviewOut(BaseModel):

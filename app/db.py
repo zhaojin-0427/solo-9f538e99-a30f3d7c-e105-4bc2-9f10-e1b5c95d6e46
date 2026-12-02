@@ -67,17 +67,54 @@ CREATE TABLE IF NOT EXISTS swap_log (
     student_b_before TEXT NOT NULL,
     swapped_at  TEXT NOT NULL
 );
+
+-- 教务核对纸卷后确认的缺答。确认号是补录时的唯一凭据；
+-- status: missing（仍缺答） -> supplemented（已凭确认号补录）
+CREATE TABLE IF NOT EXISTS missing_answers (
+    confirmation_no TEXT PRIMARY KEY,
+    student_no      TEXT NOT NULL,
+    question_no     TEXT NOT NULL,
+    confirmed_at    TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'missing'
+                    CHECK (status IN ('missing', 'supplemented')),
+    supplemented_page_no TEXT,
+    supplemented_at TEXT,
+    UNIQUE (student_no, question_no)               -- 同一考号每题只确认一次
+);
+
+-- 补录回执：确认号一旦成功使用，就持久保存首次回执，
+-- 之后无论该页已交分、已对调或服务重启，原请求重发都返回这份回执。
+CREATE TABLE IF NOT EXISTS supplement_receipts (
+    confirmation_no TEXT PRIMARY KEY,
+    page_no         TEXT NOT NULL,
+    question_no     TEXT NOT NULL,
+    student_no      TEXT NOT NULL,
+    registered_at   TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
 """
 
 
 def init_db(path: str | None = None) -> None:
-    """创建库表（幂等）。"""
+    """创建库表（幂等），并对既有卷做列级迁移。"""
     conn = _connect(path)
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         conn.close()
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """在原有 SQLite 卷上原地补列，不删旧数据。"""
+    if "supplement_of" not in _columns(conn, "pages"):
+        # 补录页记录它出自哪个确认号；普通录入为 NULL
+        conn.execute("ALTER TABLE pages ADD COLUMN supplement_of TEXT")
 
 
 @contextmanager

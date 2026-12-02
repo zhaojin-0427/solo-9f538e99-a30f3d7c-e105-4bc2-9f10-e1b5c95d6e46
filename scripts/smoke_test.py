@@ -2,23 +2,30 @@
 """端到端冒烟脚本：对真实运行的服务（uvicorn / 容器均可）走一遍业务流程。
 
 用法：
-    python scripts/smoke_test.py [BASE_URL]
+    python scripts/smoke_test.py [BASE_URL]        # 全流程，末尾落盘补录回执
+    python scripts/smoke_test.py --replay [BASE_URL]  # 重启后用回执验证原请求重发
 默认 BASE_URL=http://127.0.0.1:8000
 
 重点实测：
 1. 对调时原考号核对失败 -> 整笔拒绝，归属不变；
-2. 查分途中（会话快照固定后）继续交分 -> 旧会话结果不变，新会话取当前结果。
+2. 查分途中（会话快照固定后）继续交分 -> 旧会话结果不变，新会话取当前结果；
+3. 补录冲突（伪造确认号/身份对不上）-> 拒绝且原缺答与已录页不变；
+4. 补录页交分并与其他页对调后重发原请求 -> 仍返回首次回执；
+   服务重启后再次重发，回执依旧（--replay）。
 """
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
 
 import httpx
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
+_args = [a for a in sys.argv[1:] if not a.startswith("--")]
+BASE = _args[0] if _args else "http://127.0.0.1:8000"
+REPLAY_FILE = os.environ.get("SMOKE_REPLAY_FILE", "/tmp/exam_supplement_receipt.txt")
 PASS, FAIL = 0, 0
 
 
@@ -32,7 +39,26 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  [FAIL] {name} {detail}")
 
 
+def replay_check() -> int:
+    """重启后验证：用落盘的确认号重发原补录请求，应返回原回执。"""
+    api = httpx.Client(base_url=BASE, timeout=10)
+    with open(REPLAY_FILE, encoding="utf-8") as fh:
+        confirmation_no, registered_at = fh.read().splitlines()[:2]
+    r = api.post("/pages", json={
+        "page_no": "p-31", "question_no": "Q1", "student_no": "S3",
+        "confirmation_no": confirmation_no,
+    })
+    check("重启后重发补录请求 -> 200", r.status_code == 200, r.text)
+    check("重启后返回原确认号", r.json().get("confirmation_no") == confirmation_no, r.text)
+    check("重启后回执时间不变", r.json().get("registered_at") == registered_at, r.text)
+    print(f"\n结果：{PASS} 通过，{FAIL} 失败")
+    return 1 if FAIL else 0
+
+
 def main() -> int:
+    if "--replay" in sys.argv:
+        return replay_check()
+
     api = httpx.Client(base_url=BASE, timeout=10)
 
     print("== 0. 健康检查 ==")
@@ -147,6 +173,86 @@ def main() -> int:
     check("关闭会话 -> 200", r.status_code == 200, r.text)
     r = api.get(f"/query-sessions/{sid}")
     check("关闭后再查 -> 404", r.status_code == 404, r.text)
+
+    print("== 7. 缺答确认 ==")
+    r = api.post("/missing-answers", json={"student_no": "S3", "question_no": "Q1"})
+    check("确认 S3/Q1 缺答 -> 201", r.status_code == 201, r.text)
+    no3 = r.json().get("confirmation_no", "")
+    check("返回确认号", bool(no3), r.text)
+
+    r = api.post("/missing-answers", json={"student_no": "S3", "question_no": "Q1"})
+    check("重复确认 -> 200", r.status_code == 200, r.text)
+    check("重复确认返回原确认号", r.json().get("confirmation_no") == no3, r.text)
+
+    r = api.post("/missing-answers", json={"student_no": "S1", "question_no": "Q1"})
+    check("已有扫描页再确认缺答 -> 409", r.status_code == 409, r.text)
+
+    r = api.post("/pages", json={"page_no": "p-31", "question_no": "Q1", "student_no": "S3"})
+    check("已确认缺答时普通录页 -> 409", r.status_code == 409, r.text)
+
+    res = api.post("/query-sessions", json={"student_nos": ["S3"]}).json()["results"][0]
+    check("查分单列缺答 Q1", [m["question_no"] for m in res["missing_answers"]] == ["Q1"], str(res))
+    check("缺答计零分（总分 0）", res["total_score"] == 0, str(res))
+    check("缺答不混入待阅", res["pending_questions"] == [], str(res))
+
+    print("== 8. 补录冲突：原缺答与已录页照旧 ==")
+    r = api.post("/pages", json={
+        "page_no": "p-31", "question_no": "Q1", "student_no": "S3",
+        "confirmation_no": "not-a-real-no",
+    })
+    check("伪造确认号补录 -> 422", r.status_code == 422, r.text)
+    r = api.post("/pages", json={
+        "page_no": "p-31", "question_no": "Q1", "student_no": "S4",
+        "confirmation_no": no3,
+    })
+    check("确认号与考号/题号对不上 -> 422", r.status_code == 422, r.text)
+
+    owners = {p["page_no"]: p["student_no"] for p in api.get("/overview").json()["pages"]}
+    check("冲突后未生成补录页 p-31", "p-31" not in owners, str(owners))
+    res = api.post("/query-sessions", json={"student_nos": ["S3"]}).json()["results"][0]
+    check("冲突后缺答仍在", [m["question_no"] for m in res["missing_answers"]] == ["Q1"], str(res))
+
+    print("== 9. 成功补录并转为待阅 ==")
+    r = api.post("/pages", json={
+        "page_no": "p-31", "question_no": "Q1", "student_no": "S3",
+        "confirmation_no": no3,
+    })
+    check("凭确认号补录 -> 201", r.status_code == 201, r.text)
+    receipt = r.json()
+    res = api.post("/query-sessions", json={"student_nos": ["S3"]}).json()["results"][0]
+    check("补录后缺答清空", res["missing_answers"] == [], str(res))
+    check("补录后该题转为待阅", res["pending_questions"] == ["Q1"], str(res))
+    r = api.post("/scores", json={"page_no": "p-31", "score": 8})
+    check("补录页交 8 分 -> 201", r.status_code == 201, r.text)
+
+    print("== 10. 对调后重发原补录请求：返回原回执 ==")
+    # 造同题另一页，与补录页对调
+    r = api.post("/pages", json={"page_no": "p-41", "question_no": "Q1", "student_no": "S4"})
+    check("录入 S4/Q1 页 p-41 -> 201", r.status_code == 201, r.text)
+    r = api.post("/swaps", json={
+        "page_a": "p-31", "page_b": "p-41", "student_a": "S3", "student_b": "S4",
+    })
+    check("补录页对调 -> 200", r.status_code == 200, r.text)
+
+    r = api.post("/pages", json={
+        "page_no": "p-31", "question_no": "Q1", "student_no": "S3",
+        "confirmation_no": no3,
+    })
+    check("对调后原请求重发 -> 200", r.status_code == 200, r.text)
+    check("重发返回原确认号", r.json().get("confirmation_no") == no3, r.text)
+    check("重发返回原回执时间", r.json().get("registered_at") == receipt.get("registered_at"), r.text)
+    owners = {p["page_no"]: p["student_no"] for p in api.get("/overview").json()["pages"]}
+    check("重发未改变对调结果（p-31 仍属 S4）", owners["p-31"] == "S4", str(owners))
+
+    r = api.post("/pages", json={
+        "page_no": "p-32", "question_no": "Q1", "student_no": "S3",
+        "confirmation_no": no3,
+    })
+    check("换页号重发同一确认号 -> 409", r.status_code == 409, r.text)
+
+    # 把回执落盘，供重启后验证
+    with open(REPLAY_FILE, "w", encoding="utf-8") as fh:
+        fh.write(f"{no3}\n{receipt.get('registered_at', '')}\n")
 
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
     return 1 if FAIL else 0

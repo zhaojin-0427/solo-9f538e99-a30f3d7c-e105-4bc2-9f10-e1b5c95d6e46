@@ -6,10 +6,10 @@ import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from . import db
-from .schemas import ScoreItem, StudentResult
+from .schemas import MissingAnswerItem, ScoreItem, StudentResult
 
 
 def utc_now_iso() -> str:
@@ -19,10 +19,35 @@ def utc_now_iso() -> str:
 # ---------------------------------------------------------------- 录入 / 交分 / 对调
 
 
-def register_page(conn: sqlite3.Connection, page_no: str, question_no: str, student_no: str) -> None:
-    now = utc_now_iso()
+def register_page(
+    conn: sqlite3.Connection,
+    page_no: str,
+    question_no: str,
+    student_no: str,
+    confirmation_no: str | None = None,
+) -> Tuple[dict | None, bool]:
+    """录入扫描页。
+
+    不带确认号为普通录入，返回 ``(None, False)``；
+    带确认号走补录，返回 ``(回执, 是否为原请求重发)``。
+    """
+    if confirmation_no is not None:
+        return _supplement_page(conn, page_no, question_no, student_no, confirmation_no)
+
     if conn.execute("SELECT 1 FROM pages WHERE page_no = ?", (page_no,)).fetchone():
         raise DomainError(409, f"页号 {page_no} 已录入，不能重复录入")
+    # 教务已确认缺答的题，普通录页不能绕过确认号直接补
+    missing = conn.execute(
+        "SELECT confirmation_no FROM missing_answers "
+        "WHERE student_no = ? AND question_no = ? AND status = 'missing'",
+        (student_no, question_no),
+    ).fetchone()
+    if missing is not None:
+        raise DomainError(
+            409,
+            f"考号 {student_no} 题 {question_no} 已确认为缺答（确认号 {missing['confirmation_no']}），"
+            "普通录页不能录入，须带确认号补录",
+        )
     if conn.execute(
         "SELECT 1 FROM pages WHERE student_no = ? AND question_no = ?",
         (student_no, question_no),
@@ -33,8 +58,139 @@ def register_page(conn: sqlite3.Connection, page_no: str, question_no: str, stud
         )
     conn.execute(
         "INSERT INTO pages (page_no, question_no, student_no, registered_at) VALUES (?, ?, ?, ?)",
-        (page_no, question_no, student_no, now),
+        (page_no, question_no, student_no, utc_now_iso()),
     )
+    return None, False
+
+
+# ---------------------------------------------------------------- 缺答确认 / 补录
+
+
+def _confirm_record(row) -> dict:
+    """把确认表的一行转成对外的确认记录。"""
+    return {
+        "confirmation_no": row["confirmation_no"],
+        "student_no": row["student_no"],
+        "question_no": row["question_no"],
+        "confirmed_at": row["confirmed_at"],
+        "status": row["status"],
+    }
+
+
+def confirm_missing(conn: sqlite3.Connection, student_no: str, question_no: str) -> Tuple[dict, bool]:
+    """教务核对后确认缺答，返回 ``(确认记录, 是否新建)``。
+
+    - 已有扫描页：拒绝（409），不需要确认缺答。
+    - 同一考号同一题重复确认：返回原确认号，不新建。
+    """
+    page = conn.execute(
+        "SELECT page_no FROM pages WHERE student_no = ? AND question_no = ?",
+        (student_no, question_no),
+    ).fetchone()
+    if page is not None:
+        raise DomainError(
+            409,
+            f"考号 {student_no} 题 {question_no} 已有扫描页 {page['page_no']}，不能确认缺答",
+        )
+
+    existing = conn.execute(
+        "SELECT * FROM missing_answers WHERE student_no = ? AND question_no = ?",
+        (student_no, question_no),
+    ).fetchone()
+    if existing is not None:
+        return _confirm_record(existing), False
+
+    confirmation_no = uuid.uuid4().hex
+    confirmed_at = utc_now_iso()
+    conn.execute(
+        "INSERT INTO missing_answers (confirmation_no, student_no, question_no, confirmed_at, status) "
+        "VALUES (?, ?, ?, ?, 'missing')",
+        (confirmation_no, student_no, question_no, confirmed_at),
+    )
+    return _confirm_record(conn.execute(
+        "SELECT * FROM missing_answers WHERE confirmation_no = ?", (confirmation_no,)
+    ).fetchone()), True
+
+
+def _supplement_page(
+    conn: sqlite3.Connection,
+    page_no: str,
+    question_no: str,
+    student_no: str,
+    confirmation_no: str,
+) -> Tuple[dict, bool]:
+    """凭确认号补录漏扫页；整笔在同一写事务内完成，失败即回滚。"""
+    # 1) 先看回执：确认号一旦成功补录过，后续重发一律按首次回执处理
+    receipt = conn.execute(
+        "SELECT * FROM supplement_receipts WHERE confirmation_no = ?",
+        (confirmation_no,),
+    ).fetchone()
+    if receipt is not None:
+        if (
+            receipt["page_no"] != page_no
+            or receipt["question_no"] != question_no
+            or receipt["student_no"] != student_no
+        ):
+            raise DomainError(
+                409,
+                f"确认号 {confirmation_no} 已用于补录页 {receipt['page_no']}"
+                f"（考号 {receipt['student_no']}、题 {receipt['question_no']}），"
+                "换页号、考号或题号重发须拒绝",
+            )
+        return dict(receipt), True
+
+    conf = conn.execute(
+        "SELECT * FROM missing_answers WHERE confirmation_no = ?",
+        (confirmation_no,),
+    ).fetchone()
+    if conf is None:
+        raise DomainError(422, f"确认号 {confirmation_no} 不存在，不能补录")
+    if conf["student_no"] != student_no or conf["question_no"] != question_no:
+        raise DomainError(
+            422,
+            f"确认号 {confirmation_no} 对应考号 {conf['student_no']}、题 {conf['question_no']}，"
+            f"与提交的考号 {student_no}、题 {question_no} 对不上，拒绝补录",
+        )
+    if conf["status"] != "missing":
+        raise DomainError(409, f"确认号 {confirmation_no} 对应的缺答已补录，不能重复补录")
+    if conn.execute("SELECT 1 FROM pages WHERE page_no = ?", (page_no,)).fetchone():
+        raise DomainError(409, f"页号 {page_no} 已录入，不能重复录入")
+    if conn.execute(
+        "SELECT 1 FROM pages WHERE student_no = ? AND question_no = ?",
+        (student_no, question_no),
+    ).fetchone():
+        raise DomainError(
+            409,
+            f"考号 {student_no} 在题 {question_no} 上已有一页，不能重复补录",
+        )
+
+    registered_at = utc_now_iso()
+    conn.execute(
+        "INSERT INTO pages (page_no, question_no, student_no, registered_at, supplement_of) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (page_no, question_no, student_no, registered_at, confirmation_no),
+    )
+    conn.execute(
+        "UPDATE missing_answers SET status = 'supplemented', supplemented_page_no = ?, "
+        "supplemented_at = ? WHERE confirmation_no = ?",
+        (page_no, registered_at, confirmation_no),
+    )
+    # 回执持久化：即使之后该页交分、对调或服务重启，重发仍返回这份回执
+    conn.execute(
+        "INSERT INTO supplement_receipts "
+        "(confirmation_no, page_no, question_no, student_no, registered_at, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (confirmation_no, page_no, question_no, student_no, registered_at, registered_at),
+    )
+    return {
+        "confirmation_no": confirmation_no,
+        "page_no": page_no,
+        "question_no": question_no,
+        "student_no": student_no,
+        "registered_at": registered_at,
+        "supplemented_at": registered_at,
+    }, False
+
 
 
 def submit_score(conn: sqlite3.Connection, page_no: str, score: float) -> None:
@@ -120,7 +276,12 @@ def _compute_results(conn: sqlite3.Connection, student_nos: List[str]) -> List[S
             "SELECT page_no, question_no FROM pages WHERE student_no = ? ORDER BY question_no, page_no",
             (sno,),
         ).fetchall()
-        registered = bool(pages)
+        missing_rows = conn.execute(
+            "SELECT confirmation_no, question_no, confirmed_at FROM missing_answers "
+            "WHERE student_no = ? AND status = 'missing' ORDER BY question_no, confirmed_at",
+            (sno,),
+        ).fetchall()
+        registered = bool(pages) or bool(missing_rows)
 
         graded: List[ScoreItem] = []
         total = 0.0
@@ -144,6 +305,15 @@ def _compute_results(conn: sqlite3.Connection, student_nos: List[str]) -> List[S
 
         # 待阅：该考生已录入但还没有分的题（按题去重）
         pending = sorted({p["question_no"] for p in pages if p["question_no"] not in graded_questions})
+        # 已确认的缺答单列，计零分：不进 pending，也不进总分
+        missing = [
+            MissingAnswerItem(
+                confirmation_no=r["confirmation_no"],
+                question_no=r["question_no"],
+                confirmed_at=r["confirmed_at"],
+            )
+            for r in missing_rows
+        ]
         results.append(
             StudentResult(
                 student_no=sno,
@@ -151,6 +321,7 @@ def _compute_results(conn: sqlite3.Connection, student_nos: List[str]) -> List[S
                 total_score=round(total, 10),
                 graded_questions=graded,
                 pending_questions=pending,
+                missing_answers=missing,
             )
         )
     return results
